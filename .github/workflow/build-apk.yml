@@ -1,0 +1,158 @@
+name: Build Android APK
+
+# Wraps the official PhotoCraft web build (WebAssembly) in an Android app
+# with Capacitor and builds an installable APK. Run it by hand from the
+# Actions tab: Build Android APK -> Run workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      photocraft_version:
+        description: "PhotoCraft release version, e.g. 0.24.1"
+        required: true
+        default: "0.24.1"
+      app_name:
+        description: "App name shown on the phone (plain letters, no quotes)"
+        required: true
+        default: "My Photo Editor"
+      app_id:
+        description: "Package id, lowercase letters and dots, e.g. com.myschool.photoeditor"
+        required: true
+        default: "com.myschool.photoeditor"
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PC_VERSION_INPUT: ${{ inputs.photocraft_version }}
+      APP_NAME: ${{ inputs.app_name }}
+      APP_ID: ${{ inputs.app_id }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Check the inputs
+        run: |
+          set -eu
+          VERSION="${PC_VERSION_INPUT#v}"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+(\.[0-9]+)*([-.][0-9A-Za-z.]+)?$'; then
+            echo "Bad PhotoCraft version: '$PC_VERSION_INPUT' (example: 0.24.1)"
+            exit 1
+          fi
+          if ! printf '%s' "$APP_ID" | grep -Eq '^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$'; then
+            echo "Bad package id: '$APP_ID' (example: com.myschool.photoeditor)"
+            exit 1
+          fi
+          if printf '%s' "$APP_NAME" | grep -Eq '["\\$`]'; then
+            echo "The app name must not contain quotes, backslashes, dollar signs or backticks"
+            exit 1
+          fi
+          echo "VER=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Download the official PhotoCraft web build
+        run: |
+          set -eu
+          echo "Assets in release v${VER}:"
+          gh release view "v${VER}" -R storytold/photocraft --json assets -q '.assets[].name'
+          gh release download "v${VER}" -R storytold/photocraft -p 'photocraft-web-*.zip' -D dl
+          ls -la dl
+
+      - name: Unpack into www/
+        run: |
+          set -eu
+          mkdir -p tmp www
+          for z in dl/*.zip; do
+            unzip -q -o "$z" -d tmp
+          done
+          INDEX=$(find tmp -name index.html | awk '{ print length($0) " " $0 }' | sort -n | head -n 1 | cut -d' ' -f2-)
+          test -n "$INDEX"
+          cp -r "$(dirname "$INDEX")"/. www/
+          test -f www/index.html
+          du -sh www
+          ls -la www
+
+      - name: Add the license files (required by MIT / Apache-2.0)
+        run: |
+          set -eu
+          mkdir -p www/licenses
+          for f in LICENSE-MIT LICENSE-APACHE NOTICE; do
+            curl -fsSL "https://raw.githubusercontent.com/storytold/photocraft/v${VER}/${f}" -o "www/licenses/${f}.txt" || true
+          done
+          ls -la www/licenses
+
+      - name: Touch tweaks (no page zoom or scroll fighting the app)
+        run: |
+          set -eu
+          cat > touch-head.html <<'EOF'
+          <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+          <style>
+            html, body { touch-action: none; overscroll-behavior: none; -webkit-tap-highlight-color: transparent; }
+            canvas { touch-action: none; }
+          </style>
+          EOF
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("www/index.html")
+          html = p.read_text(encoding="utf-8")
+          snippet = pathlib.Path("touch-head.html").read_text(encoding="utf-8")
+          if "</head>" in html:
+              html = html.replace("</head>", snippet + "</head>", 1)
+          else:
+              html = snippet + html
+          p.write_text(html, encoding="utf-8")
+          PY
+          grep -c "touch-action" www/index.html
+
+      - name: Create the Android project (Capacitor)
+        run: |
+          set -eu
+          npm init -y
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          npx cap init "$APP_NAME" "$APP_ID" --web-dir www
+          npx cap add android
+          npx cap sync android
+
+      - name: Lock the app to landscape
+        run: |
+          set -eu
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          sed -i 's|android:launchMode="singleTask"|android:launchMode="singleTask" android:screenOrientation="sensorLandscape"|' "$MANIFEST"
+          grep -n "screenOrientation" "$MANIFEST" || echo "Orientation lock was not applied (manifest layout differs); the app still builds."
+
+      - name: Build the APK
+        working-directory: android
+        run: |
+          set -eu
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --console=plain
+
+      - name: Collect the APK
+        run: |
+          set -eu
+          mkdir -p out
+          cp android/app/build/outputs/apk/debug/app-debug.apk out/photo-editor.apk
+          ls -la out
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: photo-editor-apk
+          path: out/photo-editor.apk
+          if-no-files-found: error
