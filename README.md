@@ -1,0 +1,1 @@
+# Android-Craft-photo-0.19.0
