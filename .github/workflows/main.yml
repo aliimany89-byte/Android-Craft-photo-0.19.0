@@ -19,6 +19,10 @@ on:
         description: "Package id, lowercase letters and dots, e.g. com.myschool.photoeditor"
         required: true
         default: "com.myschool.photoeditor"
+      debug_overlay:
+        description: "Show an on-screen log of errors (to find out why the app does not start)"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -116,6 +120,105 @@ jobs:
           p.write_text(html, encoding="utf-8")
           PY
           grep -c "touch-action" www/index.html
+
+      - name: Add an on-screen error log (debug)
+        if: ${{ inputs.debug_overlay }}
+        run: |
+          set -eu
+          cat > www/debug-overlay.js <<'JS'
+          (function () {
+            var lines = [];
+            var panel = null;
+            var hidden = false;
+            function stamp() { return new Date().toISOString().slice(11, 19); }
+            function render() {
+              if (panel) { panel.textContent = lines.slice(-45).join("\n"); }
+            }
+            function add(kind, msg) {
+              try {
+                lines.push(stamp() + " " + kind + " " + String(msg).slice(0, 300));
+                if (lines.length > 300) { lines.shift(); }
+                render();
+              } catch (e) {}
+            }
+            function build() {
+              if (panel || !document.body) { return; }
+              panel = document.createElement("pre");
+              panel.style.cssText = "position:fixed;left:0;top:0;right:0;max-height:55%;overflow:hidden;margin:0;padding:4px 6px;background:rgba(0,0,0,0.85);color:#9f9;font:11px/1.3 monospace;white-space:pre-wrap;word-break:break-all;z-index:2147483646;pointer-events:none;";
+              var btn = document.createElement("div");
+              btn.textContent = "LOG";
+              btn.style.cssText = "position:fixed;right:4px;bottom:4px;padding:6px 10px;background:#333;color:#fff;font:12px sans-serif;border-radius:6px;z-index:2147483647;opacity:0.8;";
+              btn.addEventListener("click", function () {
+                hidden = !hidden;
+                panel.style.display = hidden ? "none" : "block";
+              });
+              document.body.appendChild(panel);
+              document.body.appendChild(btn);
+              render();
+            }
+            window.addEventListener("error", function (e) {
+              var t = e && e.target;
+              if (t && t !== window && (t.src || t.href)) { add("LOADFAIL", t.src || t.href); }
+              else { add("ERR", (e.message || "error") + " @" + (e.filename || "") + ":" + (e.lineno || "")); }
+            }, true);
+            window.addEventListener("unhandledrejection", function (e) {
+              var r = e && e.reason;
+              add("REJECT", r && (r.stack || r.message) ? (r.stack || r.message) : r);
+            });
+            window.addEventListener("securitypolicyviolation", function (e) {
+              add("CSP", e.violatedDirective + " " + e.blockedURI);
+            });
+            ["error", "warn"].forEach(function (name) {
+              var orig = console[name];
+              console[name] = function () {
+                try { add("console." + name, Array.prototype.slice.call(arguments).join(" ")); } catch (e) {}
+                if (orig) { orig.apply(console, arguments); }
+              };
+            });
+            var origFetch = window.fetch;
+            if (origFetch) {
+              window.fetch = function (input) {
+                var url = typeof input === "string" ? input : ((input && input.url) || "");
+                var short = url.split("/").slice(-2).join("/");
+                return origFetch.apply(this, arguments).then(function (r) {
+                  add(r.ok ? "OK" : "HTTP", r.status + " " + short + " " + (r.headers.get("content-type") || ""));
+                  return r;
+                }, function (e) {
+                  add("FETCHFAIL", short + " " + e);
+                  throw e;
+                });
+              };
+            }
+            add("INFO", navigator.userAgent);
+            add("INFO", "screen " + window.innerWidth + "x" + window.innerHeight + " dpr " + window.devicePixelRatio);
+            add("INFO", "WebAssembly:" + (typeof WebAssembly) + " DecompressionStream:" + (typeof DecompressionStream) + " SharedArrayBuffer:" + (typeof SharedArrayBuffer) + " isolated:" + window.crossOriginIsolated);
+            try {
+              var c = document.createElement("canvas");
+              add("INFO", "webgl2: " + (c.getContext("webgl2") ? "yes" : "NO"));
+            } catch (e) { add("INFO", "webgl2 check failed " + e); }
+            if (navigator.gpu) {
+              add("INFO", "navigator.gpu: present");
+              navigator.gpu.requestAdapter().then(function (a) {
+                add("INFO", "webgpu adapter: " + (a ? "yes" : "NO"));
+              }, function (e) { add("INFO", "webgpu adapter error " + e); });
+            } else {
+              add("INFO", "navigator.gpu: MISSING (no WebGPU)");
+            }
+            if (document.body) { build(); }
+            else { document.addEventListener("DOMContentLoaded", build); }
+          })();
+          JS
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("www/index.html")
+          html = p.read_text(encoding="utf-8")
+          tag = '<script src="debug-overlay.js"></script>'
+          html, n = re.subn(r"(<head[^>]*>)", lambda m: m.group(1) + tag, html, count=1, flags=re.I)
+          if n == 0:
+              html = tag + html
+          p.write_text(html, encoding="utf-8")
+          PY
+          grep -c "debug-overlay.js" www/index.html
 
       - name: Create the Android project (Capacitor)
         run: |
